@@ -1,0 +1,5 @@
+Model,MAE,RMSE,MAPE,R2,Better than baseline (%)
+LSTM,28.463,43.676,12.602,0.975,17.9
+GRU,26.846,41.48,11.33,0.977,22.6
+Random Forest,24.815,39.025,10.605,0.98,28.5
+Baseline (last value),34.688,53.552,14.325,0.962,0.0
