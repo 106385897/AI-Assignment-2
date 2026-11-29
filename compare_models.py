@@ -134,17 +134,17 @@ if __name__ == "__main__":
 
     #Figure 3: predicted vs real traffic at the busiest site, first 2 test days 
     busiest = pd.Series(y_true).groupby(sites).mean().idxmax()
-    idx = np.where(sites == busiest)[0][:192]          
+    idx = np.where(sites == busiest)[0][:192]          # 192 x 15 min = 2 days
     fig, ax = plt.subplots(figsize=(10, 4))
     ax.plot(y_true[idx], color=ACTUAL_COLOUR, linewidth=2, label="Actual")
     for n in names:
         if n.startswith("Baseline"):
             continue
         ax.plot(preds[n][idx], color=colours[n], linewidth=1.5, label=n)
-    ax.set_xticks(range(0, len(idx), 16), [f"{(h // 4) % 24:02d}:00" for h in range(0, len(idx), 16)])
+    ax.set_xticks(range(0, len(idx), 16), [f"{h // 4}h" for h in range(0, len(idx), 16)])
     ax.legend(frameon=False, ncol=4, loc="upper left")
     style(ax, f"Predicted vs actual flow, site {busiest} (first 2 test days)",
-          "vehicles per 15 min", "time of day (steps from start of test period)")
+          "vehicles per 15 min", "hours from the start of the test period")
     save(fig, "fig_pred_vs_actual.png")
 
     #Figure 4: error per site (are some intersections harder?) 
