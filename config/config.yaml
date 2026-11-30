@@ -1,5 +1,5 @@
 routing:
-  use_traffic: false
+  use_traffic: true
   max_routes: 5
 gui:
   window_title: TBRGS - Boroondara Traffic-Based Route Guidance

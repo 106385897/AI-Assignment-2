@@ -45,7 +45,11 @@ class BackgroundRunner:
         try:
             while True:
                 callback, value = self.results.get_nowait()
-                callback(value)
+                try:
+                    callback(value)
+                except Exception as error:  # one bad result must not stop the loop
+                    messagebox.showerror("Unexpected error",
+                                         f"{type(error).__name__}: {error}")
         except queue.Empty:
             pass
         self.root.after(100, self._poll)
@@ -289,6 +293,9 @@ class TbrgsApp(tk.Tk):
     # -------------------------------------------------------- route tab
     def _read_trip(self):
         """Validate origin and destination; raises ValueError with a friendly message."""
+        if not self.sites:
+            raise ValueError("The road network is not loaded yet. Please wait a moment "
+                             "or restart the app.")
         start = backend.validate_site(self.origin_var.get(), self.sites)
         destination = backend.validate_site(self.dest_var.get(), self.sites)
         backend.validate_pair(start, destination)
@@ -322,8 +329,10 @@ class TbrgsApp(tk.Tk):
             return
         for index, row in enumerate(backend.routes_to_rows(routes)):
             minutes = "n/a" if row["travel_time_min"] is None else f"{row['travel_time_min']:.1f}"
+            km = row["distance_km"]
             self.route_table.insert("", "end", iid=str(index), values=(
-                row["route"], minutes, f"{row['distance_km']:.2f}", row["sites"], row["source"]))
+                row["route"], minutes, "n/a" if km is None else f"{km:.2f}",
+                row["sites"], row["source"]))
         self.route_table.selection_set("0")
         self.status.set(f"{len(routes)} route(s) from {start} to {destination}.")
 
@@ -353,7 +362,13 @@ class TbrgsApp(tk.Tk):
         path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")],
                                             initialfile="routes.csv")
         if path:
-            backend.export_routes_csv(self.routes, path)
+            try:
+                backend.export_routes_csv(self.routes, path)
+            except OSError as error:
+                messagebox.showerror("Export failed",
+                                     f"Could not save the file:\n{error}\n\n"
+                                     "If it is open in Excel, close it and try again.")
+                return
             self.status.set(f"Saved {path}")
 
     def on_open_osm_map(self):
@@ -525,13 +540,30 @@ class TbrgsApp(tk.Tk):
         except ValueError as error:
             messagebox.showerror("Invalid defaults", str(error))
             return
+        typed_k = self.default_k.get().strip()
+        count = backend.clamp_routes(typed_k)
+        self.default_k.set(str(count))          # show the value actually saved
+
         self.config_data["gui"]["default_origin"] = origin
         self.config_data["gui"]["default_destination"] = destination
-        self.config_data["routing"]["max_routes"] = backend.clamp_routes(self.default_k.get())
+        self.config_data["routing"]["max_routes"] = count
         self.config_data["routing"]["use_traffic"] = self.default_traffic.get()
-        backend.save_config(self.config_data)
-        self.status.set("Defaults saved to config/config.yaml.")
+        try:
+            backend.save_config(self.config_data)
+        except OSError as error:
+            messagebox.showerror("Could not save", str(error))
+            return
 
+        # apply to the Route Finder tab straight away
+        self.origin_var.set(backend.site_label(origin, self.sites))
+        self.dest_var.set(backend.site_label(destination, self.sites))
+        self.k_var.set(str(count))
+        self.traffic_var.set(self.default_traffic.get())
+
+        note = ""
+        if typed_k != str(count):
+            note = f" (number of routes limited to 1-{backend.MAX_ROUTES})"
+        self.status.set("Defaults saved and applied to Route Finder." + note)
 
 def main():
     TbrgsApp().mainloop()
