@@ -17,6 +17,12 @@ BORDER = "#263338"
 TEXT = "#E8F5F0"
 MUTED = "#8AA39B"
 DANGER = "#FF6B6B"
+ROW_HOVER = "#1E3D36"     # dropdown row under the mouse / keyboard marker
+ROW_CURRENT = "#1B2A2F"   # dropdown row that is the current choice
+GLOW = "#2B7562"          # header glow (strongest at the top centre)
+EDGE = "#34484F"          # light top edge of a card (the "glass" highlight)
+SHADOW_1 = "#0F1317"      # soft outer shadow under a card
+SHADOW_2 = "#0B0E10"      # tighter, darker shadow right under a card
 
 ROUTE_COLOURS = ["#61E0B0", "#5AA9FF", "#FFD166", "#C792EA", "#FF8A65"]
 
@@ -44,27 +50,42 @@ def round_rect(canvas, x1, y1, x2, y2, radius, **kwargs):
 
 
 class Card(tk.Frame):
-    """A rounded panel. Put child widgets in `card.body`."""
+    """A rounded panel. Put child widgets in `card.body`.
 
-    def __init__(self, parent, bg=BG, fill=CARD, border=BORDER, radius=20, padx=16, pady=14):
+    depth=True (panels) draws a soft two-layer shadow under the card and a light
+    top edge, so it looks raised. depth=False (input wells, small buttons) stays flat."""
+
+    SHADOW_ROOM = 5      # pixels at the bottom reserved for the shadow
+
+    def __init__(self, parent, bg=BG, fill=CARD, border=BORDER, radius=20, padx=16, pady=14,
+                 depth=True):
         super().__init__(parent, bg=bg)
-        self._fill, self._border, self._radius = fill, border, radius
+        self._fill, self._border, self._radius, self._depth = fill, border, radius, depth
         self._canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
         self._canvas.place(x=0, y=0, relwidth=1, relheight=1)
         self.body = tk.Frame(self, bg=fill)
-        self.body.pack(fill="both", expand=True, padx=padx, pady=pady)
+        bottom = pady + (self.SHADOW_ROOM if depth else 0)
+        self.body.pack(fill="both", expand=True, padx=padx, pady=(pady, bottom))
         self.bind("<Configure>", self._draw)
 
     def _draw(self, _event=None):
-        self._canvas.delete("all")
+        c = self._canvas
+        c.delete("all")
         w, h = self.winfo_width(), self.winfo_height()
-        round_rect(self._canvas, 1, 1, w - 1, h - 1, self._radius,
-                   fill=self._fill, outline=self._border)
+        if not self._depth:
+            round_rect(c, 1, 1, w - 1, h - 1, self._radius, fill=self._fill, outline=self._border)
+            return
+        bottom = h - self.SHADOW_ROOM
+        round_rect(c, 0, 3, w, h, self._radius + 2, fill=SHADOW_1, outline="")
+        round_rect(c, 2, 4, w - 2, h - 1, self._radius, fill=SHADOW_2, outline="")
+        round_rect(c, 1, 1, w - 1, bottom, self._radius, fill=EDGE, outline=self._border)
+        round_rect(c, 2, 2, w - 2, bottom, self._radius, fill=self._fill, outline="")
 
 
 def field(parent, bg=CARD):
     """A small rounded, dark input well. Pack an Entry/Combobox/Spinbox into `.body`."""
-    return Card(parent, bg=bg, fill=FIELD, border=BORDER, radius=14, padx=8, pady=3)
+    return Card(parent, bg=bg, fill=FIELD, border=BORDER, radius=14, padx=8, pady=3,
+                depth=False)
 
 
 class RoundedButton(tk.Canvas):
@@ -133,6 +154,123 @@ class RoundedButton(tk.Canvas):
             self._command()
 
 
+def _rgb(hex_colour):
+    return [int(hex_colour[i:i + 2], 16) for i in (1, 3, 5)]
+
+
+def make_glow(width, height):
+    """Header background: a soft teal glow, strongest at the top centre, fading to the
+    window colour at the bottom edge so it joins the page with no visible seam."""
+    import numpy as np
+    from PIL import Image, ImageTk
+    x = np.linspace(-1, 1, max(width, 2))[None, :]
+    y = np.linspace(0, 1, height)[:, None]
+    strength = np.exp(-(x / 0.9) ** 2) * (1 - y) ** 1.0       # 0 on the last row
+    base, glow = np.array(_rgb(BG), float), np.array(_rgb(GLOW), float)
+    pixels = base + (glow - base) * (strength * 1.0)[..., None]
+    return ImageTk.PhotoImage(Image.fromarray(pixels.astype("uint8")))
+
+
+class HeaderBar(tk.Canvas):
+    """Top bar drawn on a gradient: title on the left, the first pages as centred pills,
+    the last page (Settings) as a pill on the far right.
+
+    pages: [(key, title), ...]. command(key) is called on click; step_command(+1/-1)
+    on the Left / Right arrow keys (after a pill has been clicked)."""
+
+    HEIGHT = 74
+
+    def __init__(self, parent, brand, subtitle, pages, command, step_command):
+        super().__init__(parent, height=self.HEIGHT, bg=BG, highlightthickness=0, bd=0,
+                         takefocus=0)
+        self.brand, self.subtitle, self.pages = brand, subtitle, pages
+        self.command, self.step_command = command, step_command
+        self.selected = self.hover = None
+        self._boxes, self._items, self._width, self._photo = {}, {}, 0, None
+        self._brand_font = tkfont.Font(font=(FONT["h1"][0], 20, "bold"))
+        self._tab_font = tkfont.Font(font=FONT["bold"])
+        self.bind("<Configure>", self._on_configure)
+        self.bind("<Motion>", lambda e: self._set_hover(self._pill_at(e.x, e.y)))
+        self.bind("<Leave>", lambda e: self._set_hover(None))
+        self.bind("<Button-1>", self._on_click)
+        self.bind("<Left>", lambda e: self.step_command(-1))
+        self.bind("<Right>", lambda e: self.step_command(1))
+
+    def set_selected(self, key):
+        previous, self.selected = self.selected, key
+        for name in (previous, key):
+            if name in self._items:
+                self._style(name)
+
+    def _on_configure(self, event):
+        if event.width != self._width and event.width > 50:
+            self._width = event.width
+            self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        w, cy = self._width, 32
+        self._photo = make_glow(w, self.HEIGHT)
+        self.create_image(0, 0, image=self._photo, anchor="nw")
+        self.create_text(24, cy, text=self.brand, anchor="w", fill=SOFT, font=self._brand_font)
+        sub_x = 24 + self._brand_font.measure(self.brand) + 12
+        self.create_text(sub_x, cy + 3, text=self.subtitle, anchor="w", fill="#A9C4BA",
+                         font=FONT["body"])
+
+        pill_h, pad, gap = 36, 20, 6
+        keys = [key for key, _ in self.pages]
+        widths = {key: self._tab_font.measure(title) + 2 * pad for key, title in self.pages}
+        centred, last = keys[:-1], keys[-1]
+        total = sum(widths[key] for key in centred) + gap * (len(centred) - 1)
+        left, starts = (w - total) / 2, {}
+        for key in centred:
+            starts[key] = left
+            left += widths[key] + gap
+        starts[last] = w - 24 - widths[last]
+
+        self._boxes, self._items = {}, {}
+        for key, title in self.pages:
+            x1, y1 = starts[key], cy - pill_h / 2
+            x2, y2 = x1 + widths[key], cy + pill_h / 2
+            shape = round_rect(self, x1, y1, x2, y2, pill_h / 2, fill="", outline="")
+            text = self.create_text((x1 + x2) / 2, cy, text=title, font=FONT["bold"])
+            self._boxes[key], self._items[key] = (x1, y1, x2, y2), (shape, text)
+        for key in keys:
+            self._style(key)
+
+    def _style(self, key):
+        shape, text = self._items[key]
+        if key == self.selected:
+            fill, colour = VIVID, BG
+        elif key == self.hover:
+            fill, colour = "#2A4A43", SOFT
+        else:
+            fill, colour = "", "#B4CCC3"
+        self.itemconfigure(shape, fill=fill, outline=fill)
+        self.itemconfigure(text, fill=colour)
+
+    def _pill_at(self, x, y):
+        for key, (x1, y1, x2, y2) in self._boxes.items():
+            if x1 <= x <= x2 and y1 <= y <= y2:
+                return key
+        return None
+
+    def _set_hover(self, key):
+        if key == self.hover:
+            return
+        previous, self.hover = self.hover, key
+        self.configure(cursor="hand2" if key else "")
+        for name in (previous, key):
+            if name in self._items:
+                self._style(name)
+
+    def _on_click(self, event):
+        key = self._pill_at(event.x, event.y)
+        if key:
+            self.focus_set()            # so Left / Right move between pages
+            self.command(key)
+
+
 class ScrollFrame(ttk.Frame):
     """A vertically scrollable page. Build your widgets inside `.body`.
 
@@ -185,7 +323,8 @@ def apply_theme(root):
     root.option_add("*TCombobox*Listbox.foreground", TEXT)
     root.option_add("*TCombobox*Listbox.selectBackground", VIVID)
     root.option_add("*TCombobox*Listbox.selectForeground", BG)
-    root.option_add("*TCombobox*Listbox.font", FONT["body"])
+    # larger text in the dropdown list so it is easy to read and pick from
+    root.option_add("*TCombobox*Listbox.font", (FONT["body"][0], 12))
 
     s = ttk.Style(root)
     s.theme_use("clam")
@@ -194,6 +333,7 @@ def apply_theme(root):
 
     # frames and labels
     s.configure("TFrame", background=BG)
+    s.configure("Card.TFrame", background=CARD)
     s.configure("TLabel", background=BG, foreground=TEXT)
     s.configure("Title.TLabel", font=FONT["h1"], foreground=VIVID)
     s.configure("Subtitle.TLabel", foreground=MUTED, font=FONT["body"])
@@ -215,13 +355,26 @@ def apply_theme(root):
           bordercolor=[("selected", VIVID)],
           # keep the active tab the same size as the others (clam would shrink/shift it)
           padding=[("selected", [22, 11])], expand=[("selected", [0, 0, 0, 0])])
+    # remove the focus ring inside tabs (the black outline that appears on click)
+    s.layout("TNotebook.Tab", [("Notebook.tab", {"sticky": "nswe", "children": [
+        ("Notebook.padding", {"side": "top", "sticky": "nswe", "children": [
+            ("Notebook.label", {"side": "top", "sticky": ""})]})]})])
 
-    # inputs (sit inside a rounded `field`, so they are borderless)
+    # inputs (sit inside a rounded `field`, so they are borderless).
+    # Selected text is drawn in the field's own colours, so it is never visible (no flash,
+    # no unreadable highlight). The clam theme draws a blue ring on focus; keep the border
+    # the same colour as the field instead.
     for name in ("TCombobox", "TEntry", "TSpinbox"):
         s.configure(f"Flat.{name}", fieldbackground=FIELD, background=FIELD, foreground=TEXT,
                     bordercolor=FIELD, lightcolor=FIELD, darkcolor=FIELD, borderwidth=0,
                     arrowcolor=VIVID, insertcolor=VIVID, padding=6,
-                    selectbackground=TEAL, selectforeground=TEXT)
+                    selectbackground=FIELD, selectforeground=TEXT)
+        s.map(f"Flat.{name}",
+              bordercolor=[("focus", FIELD), ("hover", FIELD)],
+              lightcolor=[("focus", FIELD), ("hover", FIELD)],
+              darkcolor=[("focus", FIELD), ("hover", FIELD)],
+              selectbackground=[("focus", FIELD)],
+              selectforeground=[("focus", TEXT)])
     s.map("Flat.TCombobox", fieldbackground=[("readonly", FIELD)],
           foreground=[("readonly", TEXT)], background=[("active", FIELD)])
     s.map("Flat.TSpinbox", background=[("active", FIELD)])
@@ -248,5 +401,12 @@ def apply_theme(root):
                 relief="flat", padding=[8, 8], borderwidth=0)
     s.map("Treeview.Heading", background=[("active", "#1A2428")])
 
-    s.configure("Vertical.TScrollbar", background=BORDER, troughcolor=FIELD, arrowcolor=VIVID,
-                borderwidth=0)
+    # slim, quiet scrollbar: thin thumb, no arrows, blends into the background
+    s.layout("Vertical.TScrollbar", [("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
+        ("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})]})])
+    s.configure("Vertical.TScrollbar", background="#1F2A2F", troughcolor=BG, bordercolor=BG,
+                lightcolor="#1F2A2F", darkcolor="#1F2A2F", borderwidth=0, width=8,
+                arrowsize=8, relief="flat")
+    s.map("Vertical.TScrollbar", background=[("active", BORDER), ("pressed", TEAL)],
+          lightcolor=[("active", BORDER), ("pressed", TEAL)],
+          darkcolor=[("active", BORDER), ("pressed", TEAL)])

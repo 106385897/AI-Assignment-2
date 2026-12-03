@@ -11,6 +11,7 @@ Tabs:
 import math
 import os
 import queue
+import re
 import threading
 import tkinter as tk
 import webbrowser
@@ -23,7 +24,8 @@ from matplotlib.figure import Figure
 
 from gui import backend
 from gui import theme
-from gui.theme import Card, RoundedButton, ScrollFrame, field
+from gui.theme import Card, HeaderBar, RoundedButton, ScrollFrame, field
+
 
 class BackgroundRunner:
     """Run slow work in a thread and deliver the result on the Tk main thread."""
@@ -55,6 +57,309 @@ class BackgroundRunner:
         self.root.after(100, self._poll)
 
 
+def quiet_selection(widget):
+    """Never leave the text highlighted after focusing, clicking or stepping a value."""
+    def clear(_event=None):
+        widget.after_idle(lambda: widget.selection_clear())
+    for sequence in ("<FocusIn>", "<ButtonRelease-1>", "<<Increment>>", "<<Decrement>>",
+                     "<KeyRelease-Up>", "<KeyRelease-Down>"):
+        widget.bind(sequence, clear, add="+")
+
+
+class SitePicker(ttk.Frame):
+    """Choose a SCATS site. One job, a few simple behaviours:
+
+        [ 2827  EASTERN FWY/BULLEEN/THOMPSONS ]  [ v ]
+
+      * The box holds the SCATS number; the intersection name sits next to it.
+      * The arrow is its own button. It always opens the FULL list of sites,
+        scrolled to the current choice.
+      * Typing a number (or part of a name) never hides sites: the list jumps to the
+        first match and marks it. Enter picks the marked row, Esc closes the list.
+      * Click a row to choose it. Clicking anywhere else closes the list.
+    """
+    MAX_ROWS = 8
+    IGNORED_KEYS = {"Up", "Down", "Left", "Right", "Return", "Tab", "Escape", "Shift_L",
+                    "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Caps_Lock"}
+
+    def __init__(self, parent, variable):
+        super().__init__(parent, style="Card.TFrame")
+        self.var = variable
+        self.sites, self.rows = {}, []
+        self.popup = self.canvas = self.inner = self.scrollbar = None
+        self.marked, self.row_height, self._visible = None, 0, False
+        family = theme.FONT["body"][0]
+        self._num_font, self._text_font = (family, 12, "bold"), (family, 12)
+
+        self.columnconfigure(0, weight=1)
+        # the typing box: number + name
+        self.well = field(self)
+        self.well.grid(row=0, column=0, sticky="nsew")
+        self.entry = ttk.Entry(self.well.body, textvariable=variable, width=6, style="Flat.TEntry")
+        self.entry.pack(side="left")
+        self.name = tk.Label(self.well.body, text="", bg=theme.FIELD, fg=theme.MUTED,
+                             font=theme.FONT["small"], anchor="w")
+        self.name.pack(side="left", fill="x", expand=True, padx=(10, 6))
+        self.name.bind("<Button-1>", lambda e: self.entry.focus_set())
+
+        # the arrow: a separate button
+        self.button = Card(self, bg=theme.CARD, fill=theme.FIELD, radius=14, padx=14, pady=3,
+                           depth=False)
+        self.button.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+        self.arrow = tk.Label(self.button.body, text="\u25BE", bg=theme.FIELD, fg=theme.VIVID,
+                              font=self._text_font, cursor="hand2")
+        self.arrow.pack(expand=True)
+        for widget in (self.button, self.button._canvas, self.button.body, self.arrow):
+            widget.bind("<Button-1>", self._on_arrow)
+            widget.bind("<Enter>", lambda e: self.arrow.config(fg=theme.SOFT))
+            widget.bind("<Leave>", lambda e: self.arrow.config(fg=theme.VIVID))
+
+        self._inside = {str(w) for w in (self.well, self.well._canvas, self.well.body, self.entry,
+                                         self.name, self.button, self.button._canvas,
+                                         self.button.body, self.arrow)}
+        quiet_selection(self.entry)
+        self.entry.bind("<KeyRelease>", self._on_key, add="+")
+        self.entry.bind("<Down>", lambda e: self._move(1))
+        self.entry.bind("<Up>", lambda e: self._move(-1))
+        self.entry.bind("<Return>", self._on_return)
+        self.entry.bind("<Escape>", lambda e: self._close())
+        self.entry.bind("<Tab>", lambda e: self._close(), add="+")
+        self.entry.bind("<Unmap>", lambda e: self._close())
+        root = self.winfo_toplevel()
+        root.bind("<Button-1>", self._on_root_click, add="+")
+        root.bind("<Configure>", lambda e: self._close() if e.widget is root else None, add="+")
+        variable.trace_add("write", lambda *_: self._show_name())
+
+    # ---------------------------------------------------------- data
+    def set_sites(self, sites):
+        self.sites = sites
+        if self.popup is not None:          # rebuild the list lazily with the new sites
+            self.popup.destroy()
+            self.popup = None
+            self.rows, self._visible = [], False
+        self._show_name()
+
+    def _current_site(self):
+        match = re.match(r"\d+", self.var.get().strip())
+        return int(match.group()) if match else None
+
+    def _show_name(self):
+        site = self._current_site()
+        self.name.config(text=self.sites[site]["name"] if site in self.sites else "")
+
+    # ---------------------------------------------------- user actions
+    def _on_arrow(self, _event=None):
+        if self._visible:
+            self._close()
+        else:
+            self._open_full()
+            self.entry.focus_set()
+
+    def _on_key(self, event):
+        if event.keysym in self.IGNORED_KEYS or not self.sites:
+            return
+        if not self._visible:
+            self._show()
+        text = self.var.get().strip()
+        index = None
+        if text:
+            index = next((i for i, row in enumerate(self.rows)
+                          if str(row["site"]).startswith(text)), None)
+            if index is None:
+                low = text.lower()
+                index = next((i for i, row in enumerate(self.rows)
+                              if low in self.sites[row["site"]]["name"].lower()), None)
+        self._mark(index, scroll="top" if index is not None else None)
+        if index is None:
+            self.canvas.yview_moveto(0)
+
+    def _on_return(self, _event=None):
+        if self._visible and self.marked is not None:
+            self._pick(self.marked)
+        else:
+            self._close()
+        return "break"
+
+    def _move(self, step):
+        if not self.sites:
+            return "break"
+        if not self._visible:
+            if step > 0:
+                self._open_full()
+            return "break"
+        index = 0 if self.marked is None else max(0, min(len(self.rows) - 1, self.marked + step))
+        self._mark(index, scroll="visible")
+        return "break"
+
+    def _on_root_click(self, event):
+        if self._visible and str(event.widget) not in self._inside:
+            self._close()
+
+    def _pick(self, index):
+        self.var.set(str(self.rows[index]["site"]))     # the box keeps just the number
+        self._close()
+        self.entry.focus_set()
+        self.entry.icursor("end")
+        self.entry.selection_clear()
+
+    # ------------------------------------------------------------ popup
+    def _build_popup(self):
+        self.popup = tk.Toplevel(self)
+        self.popup.withdraw()
+        self.popup.overrideredirect(True)
+        try:
+            self.popup.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        border = tk.Frame(self.popup, bg=theme.BORDER, padx=1, pady=1)
+        border.pack(fill="both", expand=True)
+        holder = tk.Frame(border, bg=theme.FIELD)
+        holder.pack(fill="both", expand=True)
+        self.scrollbar = ttk.Scrollbar(holder, orient="vertical")
+        self.canvas = tk.Canvas(holder, bg=theme.FIELD, highlightthickness=0, bd=0)
+        self.scrollbar.configure(command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.inner = tk.Frame(self.canvas, bg=theme.FIELD)
+        self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+
+        self.rows = [self._make_row(index, site) for index, site in enumerate(sorted(self.sites))]
+        self.inner.update_idletasks()
+        self.row_height = max(1, self.rows[0]["frame"].winfo_reqheight()) if self.rows else 1
+        width = self.inner.winfo_reqwidth()                 # as wide as the longest name
+        visible_rows = min(len(self.rows), self.MAX_ROWS)
+        self.canvas.configure(width=width, height=visible_rows * self.row_height,
+                              yscrollincrement=self.row_height,
+                              scrollregion=(0, 0, width, len(self.rows) * self.row_height))
+        if len(self.rows) > self.MAX_ROWS:
+            self.scrollbar.pack(side="right", fill="y")
+        self.canvas.pack(side="left")
+        for widget in (self.canvas, self.inner):
+            self._bind_wheel(widget)
+
+    def _make_row(self, index, site):
+        frame = tk.Frame(self.inner, bg=theme.FIELD, cursor="hand2")
+        frame.pack(fill="x")
+        bar = tk.Frame(frame, width=3, bg=theme.FIELD)
+        bar.pack(side="left", fill="y")
+        number = tk.Label(frame, text=str(site), width=5, anchor="w", font=self._num_font,
+                          fg=theme.VIVID, bg=theme.FIELD, pady=6)
+        number.pack(side="left", padx=(10, 0))
+        name = tk.Label(frame, text=self.sites[site]["name"], anchor="w", font=self._text_font,
+                        fg=theme.TEXT, bg=theme.FIELD, pady=6)
+        name.pack(side="left", fill="x", expand=True, padx=(8, 18))
+        for widget in (frame, bar, number, name):
+            widget.bind("<Enter>", lambda e, i=index: self._mark(i, scroll=None))
+            widget.bind("<ButtonRelease-1>", lambda e, i=index: self._pick(i))
+            self._bind_wheel(widget)
+        return {"site": site, "frame": frame, "bar": bar, "number": number, "name": name}
+
+    def _bind_wheel(self, widget):
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            widget.bind(sequence, self._on_wheel)
+
+    def _on_wheel(self, event):
+        if len(self.rows) > self.MAX_ROWS:
+            up = event.num == 4 or getattr(event, "delta", 0) > 0
+            self.canvas.yview_scroll(-2 if up else 2, "units")
+        return "break"          # never scroll the page behind the list
+
+    def _paint(self, index):
+        row = self.rows[index]
+        current = row["site"] == self._current_site()
+        if index == self.marked:
+            colour = theme.ROW_HOVER
+        else:
+            colour = theme.ROW_CURRENT if current else theme.FIELD
+        for key in ("frame", "number", "name"):
+            row[key].config(bg=colour)
+        row["bar"].config(bg=theme.VIVID if current else colour)
+
+    def _mark(self, index, scroll="visible"):
+        previous, self.marked = self.marked, index
+        if previous is not None and previous < len(self.rows):
+            self._paint(previous)
+        if index is None:
+            return
+        self._paint(index)
+        total = self.row_height * len(self.rows)
+        view = self.row_height * min(len(self.rows), self.MAX_ROWS)
+        top, bottom = index * self.row_height, (index + 1) * self.row_height
+        if total <= view or scroll is None:
+            return
+        if scroll == "top":
+            self.canvas.yview_moveto(min(top, total - view) / total)
+        else:
+            offset = self.canvas.canvasy(0)
+            if top < offset:
+                self.canvas.yview_moveto(top / total)
+            elif bottom > offset + view:
+                self.canvas.yview_moveto((bottom - view) / total)
+
+    def _show(self):
+        if self.popup is None:
+            self._build_popup()
+        x = self.well.winfo_rootx()
+        y = self.well.winfo_rooty() + self.well.winfo_height() + 4
+        self.popup.geometry(f"+{x}+{y}")
+        self.popup.deiconify()
+        self.popup.lift()
+        self._visible = True
+
+    def _open_full(self):
+        """Show every site, marked and scrolled to the current choice."""
+        if not self.sites:
+            return
+        self._show()
+        for index in range(len(self.rows)):
+            self.marked = None
+            self._paint(index)
+        current = self._current_site()
+        index = next((i for i, row in enumerate(self.rows) if row["site"] == current), None)
+        if index is None:
+            self.canvas.yview_moveto(0)
+        else:
+            self._mark(index, scroll="top")
+
+    def _close(self):
+        if self.popup is not None and self._visible:
+            self.popup.withdraw()
+        self._visible = False
+
+
+class Stepper(tk.Frame):
+    """Number-of-routes control:  [ - ]  5  [ + ]  (large buttons, limited to low..high)."""
+
+    def __init__(self, parent, variable, low=1, high=5):
+        super().__init__(parent, bg=theme.CARD)
+        self.var, self.low, self.high = variable, low, high
+        self.minus = RoundedButton(self, "\u2212", lambda: self._step(-1), kind="secondary",
+                                   padx=14, pady=8)
+        self.value = tk.Label(self, textvariable=variable, bg=theme.CARD, fg=theme.TEXT,
+                              font=theme.FONT["h2"], width=3)
+        self.plus = RoundedButton(self, "+", lambda: self._step(1), kind="secondary",
+                                  padx=14, pady=8)
+        self.minus.pack(side="left")
+        self.value.pack(side="left")
+        self.plus.pack(side="left")
+        variable.trace_add("write", lambda *_: self._refresh())
+        self._refresh()
+
+    def _current(self):
+        try:
+            number = int(float(self.var.get()))
+        except ValueError:
+            number = self.high
+        return max(self.low, min(self.high, number))
+
+    def _step(self, change):
+        self.var.set(str(max(self.low, min(self.high, self._current() + change))))
+
+    def _refresh(self):
+        number = self._current()
+        self.minus.config(state="normal" if number > self.low else "disabled")
+        self.plus.config(state="normal" if number < self.high else "disabled")
+
+
 class TbrgsApp(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -79,30 +384,59 @@ class TbrgsApp(tk.Tk):
         self.runner.run(backend.load_network, self._on_network_loaded, self._on_network_failed)
 
     # ------------------------------------------------------------ layout
+    PAGES = [("route", "Route Finder"), ("algo", "Algorithm Comparison"),
+             ("model", "Model Results"), ("settings", "Settings")]
+
     def _build_ui(self):
-        header = ttk.Frame(self, padding=(22, 16, 22, 6))
-        header.pack(fill="x")
-        ttk.Label(header, text="TBRGS", style="Title.TLabel").pack(side="left")
-        ttk.Label(header, text="  Boroondara traffic-based route guidance",
-                  style="Subtitle.TLabel").pack(side="left", pady=(10, 0))
+        # --- header: glow background, title left, tabs centred, Settings far right
+        self.header = HeaderBar(self, "TBRGS", "Boroondara", self.PAGES,
+                                self.show_page, self._step_page)
+        self.header.pack(fill="x")
 
-        ttk.Label(self, textvariable=self.status, style="Status.TLabel", anchor="w",
-                  padding=(22, 8)).pack(fill="x", side="bottom")
+        # --- status bar (bottom): coloured dot + message
+        bar = tk.Frame(self, bg=theme.PANEL)
+        bar.pack(fill="x", side="bottom")
+        self.status_dot = tk.Canvas(bar, width=12, height=12, bg=theme.PANEL,
+                                    highlightthickness=0, bd=0)
+        self.status_dot.pack(side="left", padx=(22, 0))
+        self._dot = self.status_dot.create_oval(1, 1, 11, 11, fill="#FFD166", outline="")
+        ttk.Label(bar, textvariable=self.status, style="Status.TLabel", anchor="w",
+                  padding=(10, 8)).pack(side="left", fill="x", expand=True)
 
-        notebook = ttk.Notebook(self)
-        notebook.pack(fill="both", expand=True, padx=16, pady=(4, 10))
-        tabs = {}
-        for key, title in [("route", "Route Finder"), ("algo", "Algorithm Comparison"),
-                           ("model", "Model Results"), ("settings", "Settings")]:
-            page = ttk.Frame(notebook)
-            notebook.add(page, text=title)
+        # --- pages: only the selected one is shown
+        self.page_area = tk.Frame(self, bg=theme.BG)
+        self.page_area.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+        self.pages, tabs, self.current_page = {}, {}, None
+        for key, _title in self.PAGES:
+            page = ttk.Frame(self.page_area)
             scroller = ScrollFrame(page)
             scroller.pack(fill="both", expand=True)
+            self.pages[key] = page
             tabs[key] = scroller.body
         self._build_route_tab(tabs["route"])
         self._build_algorithm_tab(tabs["algo"])
         self._build_model_tab(tabs["model"])
         self._build_settings_tab(tabs["settings"])
+        self.show_page("route")
+
+    def show_page(self, key):
+        if key == self.current_page:
+            return
+        if self.current_page:
+            self.pages[self.current_page].pack_forget()
+        self.pages[key].pack(fill="both", expand=True)
+        self.header.set_selected(key)
+        self.current_page = key
+
+    def _step_page(self, step):
+        order = [key for key, _title in self.PAGES]
+        key = order[(order.index(self.current_page) + step) % len(order)]
+        self.show_page(key)
+        self.header.focus_set()
+        return "break"
+
+    def _set_dot(self, colour):
+        self.status_dot.itemconfigure(self._dot, fill=colour)
 
     def _build_route_tab(self, tab):
         tab.columnconfigure(0, weight=1)   # trip planner and routes take the spare width
@@ -125,20 +459,14 @@ class TbrgsApp(tk.Tk):
         ttk.Label(body, text="Origin (SCATS site)", style="CardMuted.TLabel").grid(
             row=1, column=0, columnspan=2, sticky="w")
         self.origin_var = tk.StringVar()
-        origin_field = field(body)
-        origin_field.grid(row=2, column=0, columnspan=2, sticky="we", pady=(2, 8))
-        self.origin_box = ttk.Combobox(origin_field.body, textvariable=self.origin_var,
-                                       width=34, style="Flat.TCombobox")
-        self.origin_box.pack(fill="x")
+        self.origin_picker = SitePicker(body, self.origin_var)
+        self.origin_picker.grid(row=2, column=0, columnspan=2, sticky="we", pady=(2, 8))
 
         ttk.Label(body, text="Destination (SCATS site)", style="CardMuted.TLabel").grid(
             row=3, column=0, columnspan=2, sticky="w")
         self.dest_var = tk.StringVar()
-        dest_field = field(body)
-        dest_field.grid(row=4, column=0, columnspan=2, sticky="we", pady=(2, 8))
-        self.dest_box = ttk.Combobox(dest_field.body, textvariable=self.dest_var,
-                                     width=34, style="Flat.TCombobox")
-        self.dest_box.pack(fill="x")
+        self.dest_picker = SitePicker(body, self.dest_var)
+        self.dest_picker.grid(row=4, column=0, columnspan=2, sticky="we", pady=(2, 8))
 
         self.traffic_var = tk.BooleanVar(value=self.config_data["routing"]["use_traffic"])
         ttk.Radiobutton(body, text="Traffic-aware", variable=self.traffic_var, value=True,
@@ -149,10 +477,8 @@ class TbrgsApp(tk.Tk):
         ttk.Label(body, text="Number of routes (1-5)", style="Card.TLabel").grid(
             row=6, column=0, sticky="w", pady=(4, 0))
         self.k_var = tk.StringVar(value=str(self.config_data["routing"]["max_routes"]))
-        k_field = field(body)
-        k_field.grid(row=6, column=1, sticky="w", pady=(4, 0))
-        ttk.Spinbox(k_field.body, from_=1, to=5, width=4, textvariable=self.k_var,
-                    style="Flat.TSpinbox").pack()
+        Stepper(body, self.k_var, 1, backend.MAX_ROUTES).grid(
+            row=6, column=1, sticky="w", pady=(4, 0))
 
         buttons = tk.Frame(body, bg=theme.CARD)
         buttons.grid(row=7, column=0, columnspan=2, sticky="w", pady=(16, 0))
@@ -237,6 +563,7 @@ class TbrgsApp(tk.Tk):
                                        state="readonly", width=34, style="Flat.TCombobox")
         self.figure_box.pack()
         self.figure_box.bind("<<ComboboxSelected>>", self.on_figure_selected)
+        quiet_selection(self.figure_box)
         RoundedButton(picker, "Reload", self._load_model_results, kind="secondary").pack(side="left")
         self.figure_label = ttk.Label(graph_card.body, text="", style="Card.TLabel")
         self.figure_label.pack(fill="both", expand=True, pady=(10, 0))
@@ -252,14 +579,23 @@ class TbrgsApp(tk.Tk):
         self.default_dest = tk.StringVar(value=str(self.config_data["gui"]["default_destination"]))
         self.default_k = tk.StringVar(value=str(self.config_data["routing"]["max_routes"]))
         self.default_traffic = tk.BooleanVar(value=self.config_data["routing"]["use_traffic"])
-        for row, (label, variable) in enumerate([("Default origin", self.default_origin),
-                                                 ("Default destination", self.default_dest),
-                                                 ("Default number of routes", self.default_k)], start=1):
-            ttk.Label(body, text=label, style="Card.TLabel").grid(row=row, column=0, sticky="w", pady=4)
-            entry_field = field(body)
-            entry_field.grid(row=row, column=1, padx=14, pady=4, sticky="w")
-            ttk.Entry(entry_field.body, textvariable=variable, width=12,
-                      style="Flat.TEntry").pack()
+
+        ttk.Label(body, text="Default origin", style="Card.TLabel").grid(
+            row=1, column=0, sticky="nw", pady=4)
+        self.default_origin_picker = SitePicker(body, self.default_origin)
+        self.default_origin_picker.grid(row=1, column=1, padx=14, pady=4, sticky="we")
+
+        ttk.Label(body, text="Default destination", style="Card.TLabel").grid(
+            row=2, column=0, sticky="nw", pady=4)
+        self.default_dest_picker = SitePicker(body, self.default_dest)
+        self.default_dest_picker.grid(row=2, column=1, padx=14, pady=4, sticky="we")
+
+        ttk.Label(body, text="Default number of routes", style="Card.TLabel").grid(
+            row=3, column=0, sticky="w", pady=4)
+        Stepper(body, self.default_k, 1, backend.MAX_ROUTES).grid(
+            row=3, column=1, padx=14, pady=4, sticky="w")
+        body.columnconfigure(1, weight=1)
+
         ttk.Checkbutton(body, text="Traffic-aware by default", variable=self.default_traffic,
                         style="Card.TCheckbutton").grid(row=4, column=0, columnspan=2, sticky="w", pady=6)
         RoundedButton(body, "Save defaults", self.on_save_defaults).grid(
@@ -276,16 +612,18 @@ class TbrgsApp(tk.Tk):
     # ------------------------------------------------------ network load
     def _on_network_loaded(self, result):
         self.graph, self.sites = result
-        labels = [backend.site_label(site, self.sites) for site in sorted(self.sites)]
-        self.origin_box["values"] = labels
-        self.dest_box["values"] = labels
+        for picker in (self.origin_picker, self.dest_picker,
+                       self.default_origin_picker, self.default_dest_picker):
+            picker.set_sites(self.sites)
+        # the boxes hold just the SCATS number; the name appears underneath
         for variable, key in [(self.origin_var, "default_origin"), (self.dest_var, "default_destination")]:
-            site = int(self.config_data["gui"][key])
-            variable.set(backend.site_label(site, self.sites))
+            variable.set(str(self.config_data["gui"][key]))
         self.draw_map()
+        self._set_dot(theme.VIVID)
         self.status.set(f"Ready. {len(self.sites)} SCATS sites loaded.")
 
     def _on_network_failed(self, error):
+        self._set_dot(theme.DANGER)
         self.status.set("Could not load the network.")
         messagebox.showerror("Startup error", f"{type(error).__name__}: {error}\n\n"
                              "Run the GUI from the project root with: python -m gui.app")
@@ -554,9 +892,9 @@ class TbrgsApp(tk.Tk):
             messagebox.showerror("Could not save", str(error))
             return
 
-        # apply to the Route Finder tab straight away
-        self.origin_var.set(backend.site_label(origin, self.sites))
-        self.dest_var.set(backend.site_label(destination, self.sites))
+        # apply to the Route Finder tab straight away (boxes hold just the number)
+        self.origin_var.set(str(origin))
+        self.dest_var.set(str(destination))
         self.k_var.set(str(count))
         self.traffic_var.set(self.default_traffic.get())
 
@@ -564,6 +902,7 @@ class TbrgsApp(tk.Tk):
         if typed_k != str(count):
             note = f" (number of routes limited to 1-{backend.MAX_ROUTES})"
         self.status.set("Defaults saved and applied to Route Finder." + note)
+
 
 def main():
     TbrgsApp().mainloop()
