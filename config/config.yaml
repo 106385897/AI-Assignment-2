@@ -1,0 +1,11 @@
+routing:
+  use_traffic: true
+  max_routes: 5
+gui:
+  window_title: TBRGS - Boroondara Traffic-Based Route Guidance
+  default_origin: 2000
+  default_destination: 3002
+paths:
+  route_map_png: outputs/top_five_osm_routes.png
+  figures_dir: outputs/figures
+  comparison_table: outputs/comparison_table.csv
