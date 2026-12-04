@@ -1,4 +1,4 @@
-# AI Assignment 2
+﻿# AI Assignment 2
 
 COS30019 - Introduction to Artificial Intelligence
 
@@ -6,7 +6,7 @@ COS30019 - Introduction to Artificial Intelligence
 
 The routing system uses SCATS intersection locations and OpenStreetMap road data to generate alternative routes through Boroondara, Melbourne.
 
-The current implementation supports distance-based routing. Traffic-based travel time calculations are still being integrated.
+The system supports distance-only and traffic-aware routing. Traffic-aware routes use predicted traffic flows to estimate travel times and rank up to five alternative routes.
 
 ### Main Files
 
@@ -52,7 +52,7 @@ Each result contains:
 - `route_number` - Route ranking.
 - `scats_sites` - Ordered SCATS intersections.
 - `distance_km` - Total estimated distance.
-- `travel_time_seconds` - Estimated travel time, currently unavailable.
+- `travel_time_seconds` - Estimated travel time in seconds for traffic-aware routes.
 - `status` - Current routing mode.
 
 Invalid SCATS numbers return an empty list.
@@ -69,16 +69,18 @@ python routing/test_travel_time.py
 python routing/test_route_traffic.py
 ```
 
-The current implementation has passed 26 tests across these three modules.
+The routing implementation passes 90 automated tests covering search algorithms, travel-time calculations, traffic integration and route recommendations.
 
 ### Current Limitations
 
-- Routes are currently ranked by distance, not predicted travel time.
+- Traffic-aware routes use fixed average predicted flows rather than time-of-day-specific or live traffic.
 - The SCATS connection graph is provisional and requires further road validation.
 - Traffic predictions are aggregated across multiple intersection detectors.
 - Some predicted flows exceed the conversion formula's assumed road capacity.
 - SCATS 3685 and 4264 have no predictions in the shared test dataset.
-- The correct traffic-flow conversion method is awaiting tutor clarification.
+- Travel times are estimated using the traffic-flow conversion method provided in the assignment.
 - The full road-network generation process uses additional source data and a locally saved OpenStreetMap graph.
 
-These limitations will be addressed during the final integration and validation stages.
+Future improvements could include time-dependent traffic predictions and further road-network validation.
+
+

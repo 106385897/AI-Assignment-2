@@ -1,4 +1,4 @@
-
+﻿
 from pathlib import Path
 
 import osmnx as ox
@@ -20,7 +20,7 @@ def main():
 
     print("Loading traffic-aware SCATS routes...")
 
-    scats_graph = load_graph(use_traffic=True)
+    scats_graph = load_graph(use_traffic=True, allow_historical_fallback=True)
 
     routes = find_top_five_routes(
         scats_graph,
@@ -308,3 +308,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
